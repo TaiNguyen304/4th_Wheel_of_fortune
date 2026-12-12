@@ -1267,6 +1267,13 @@
                 globalSpinButtons[payload.playerColor] = false;
                 updates.spinButtons = Object.assign({}, globalSpinButtons);
             }
+            if (payload.spinSoundId && payload.spinMusic && payload.spinMusic !== 'none') {
+                updates.activeSound = {
+                    sound: payload.spinMusic,
+                    soundId: payload.spinSoundId,
+                    timestamp: payload.startTime || Date.now()
+                };
+            }
             updateWheelStateFields(updates);
         }
 
@@ -1292,9 +1299,38 @@
             return merged;
         }
 
-        function initChannel() {
-            if (!roomId || channel) return;
-            channel = supabase.channel('wheel_room_' + roomId, {
+        let channelStatus = 'DISCONNECTED';
+        let channelRoomId = null;
+        let channelReconnectTimer = null;
+
+        function scheduleControllerReconnect() {
+            if (channelReconnectTimer || !roomId) return;
+            channelReconnectTimer = setTimeout(function () {
+                channelReconnectTimer = null;
+                if (roomId && channelStatus !== 'SUBSCRIBED') {
+                    initChannel(true);
+                }
+            }, 2000);
+        }
+
+        function initChannel(forceReconnect) {
+            if (!roomId) return;
+            if (channel && !forceReconnect && channelRoomId === roomId) return;
+
+            if (channel) {
+                try { supabase.removeChannel(channel); } catch (e) {}
+                channel = null;
+            }
+            if (channelReconnectTimer) {
+                clearTimeout(channelReconnectTimer);
+                channelReconnectTimer = null;
+            }
+
+            const targetRoomId = roomId;
+            channelRoomId = targetRoomId;
+            channelStatus = 'CONNECTING';
+
+            channel = supabase.channel('wheel_room_' + targetRoomId, {
                 config: { broadcast: { self: true } }
             });
             channel.on('broadcast', { event: 'spin_wheel' }, function (payload) {
@@ -1326,19 +1362,65 @@
                     });
                 }
             });
-            channel.subscribe();
+            channel.subscribe(function (status) {
+                if (targetRoomId !== roomId) return;
+                channelStatus = status;
+                if (status === 'SUBSCRIBED') {
+                    if (channelReconnectTimer) {
+                        clearTimeout(channelReconnectTimer);
+                        channelReconnectTimer = null;
+                    }
+                } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                    scheduleControllerReconnect();
+                }
+            });
         }
+
+        window.addEventListener('online', function () {
+            if (roomId && channelStatus !== 'SUBSCRIBED') {
+                initChannel(true);
+            }
+        });
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden && roomId && channelStatus !== 'SUBSCRIBED') {
+                initChannel(true);
+            }
+        });
 
         function sendEvent(eventName, payloadData) {
             if (!roomId || !channel) {
                 showRoomError('Vui lòng chọn phòng trước khi điều khiển!');
                 return;
             }
-            channel.send({
-                type: 'broadcast',
-                event: eventName,
-                payload: payloadData
-            });
+            try {
+                const sendPromise = channel.send({
+                    type: 'broadcast',
+                    event: eventName,
+                    payload: payloadData
+                });
+                if (sendPromise && typeof sendPromise.then === 'function') {
+                    sendPromise.then(function (res) {
+                        if (res !== 'ok') {
+                            if (typeof channel.httpSend === 'function') {
+                                channel.httpSend(eventName, payloadData).catch(function () {});
+                            }
+                            if (channelStatus !== 'SUBSCRIBED') {
+                                scheduleControllerReconnect();
+                            }
+                        }
+                    }).catch(function () {
+                        if (typeof channel.httpSend === 'function') {
+                            channel.httpSend(eventName, payloadData).catch(function () {});
+                        }
+                        scheduleControllerReconnect();
+                    });
+                }
+            } catch (e) {
+                if (channel && typeof channel.httpSend === 'function') {
+                    try { channel.httpSend(eventName, payloadData).catch(function () {}); } catch (err) {}
+                }
+                scheduleControllerReconnect();
+            }
         }
 
         let currentRotation = 270;
@@ -1397,15 +1479,24 @@
 
             currentRotation = normalizeAngle(spin.targetRot);
 
+            const spinSoundEvent = (savedSpinMusic && savedSpinMusic !== 'none') ? {
+                sound: savedSpinMusic,
+                soundId: roomId + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                timestamp: Date.now()
+            } : null;
+
             sendEvent('spin_wheel', {
                 duration: spin.finalDuration,
                 randomOffset: randomOffset,
                 startTime: startTime,
                 startRot: startRot,
                 minRotations: MIN_SPIN_ROTATIONS,
-                spinMusic: savedSpinMusic
+                spinMusic: savedSpinMusic,
+                spinSoundId: spinSoundEvent ? spinSoundEvent.soundId : null
             });
-            updateWheelStateFields({ currentRotation: currentRotation, popupDisplay: 'none' });
+            const spinUpdates = { currentRotation: currentRotation, popupDisplay: 'none' };
+            if (spinSoundEvent) spinUpdates.activeSound = spinSoundEvent;
+            updateWheelStateFields(spinUpdates);
         }
 
         function setSpinMusicConfig() {
@@ -1909,10 +2000,16 @@
             setControllerActive(false);
         }
 
-        // BỔ SUNG: Hàm phát/dừng âm thanh theo phòng
+        // BỔ SUNG: Hàm phát/dừng âm thanh theo phòng (Realtime + lưu trạng thái fallback đa mạng)
         function triggerSound(soundFile) {
             if (!roomId || !channel) { showRoomError('Vui lòng bấm "Tạo phòng mới" trước khi thao tác!'); return; }
-            sendEvent('play_sound', { sound: soundFile, timestamp: Date.now() });
+            const soundEvent = {
+                sound: soundFile,
+                soundId: roomId + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                timestamp: Date.now()
+            };
+            sendEvent('play_sound', soundEvent);
+            updateWheelStateFields({ activeSound: soundEvent });
         }
 
         function easeTiltSubWheel(direction) {
